@@ -110,17 +110,20 @@ export class CloudflareWorkersDeploymentProvider implements PublicDeploymentProv
     requireNonBlank(correlationTag, 'correlationTag');
 
     return await this.#withConfig(distDir, async (configPath) => {
-      await this.#runWranglerMustSucceed([
-        'versions',
-        'upload',
-        distDir,
-        '--config',
-        configPath,
-        '--tag',
-        correlationTag,
-      ]);
+      const args = ['versions', 'upload', distDir, '--config', configPath, '--tag', correlationTag];
+      const result = await this.#commandRunner.run(this.#wranglerBin, args);
+      // RC9 L-035: wrangler 4.124.0 exits 1 AFTER the version is created when the
+      // script has previews enabled and the token cannot read the account
+      // workers.dev subdomain. A printed version id that the tag lookup confirms
+      // is the created version; anything else keeps the fail-closed path.
+      const printed = result.exitCode === 0 ? null : printedVersionId(result.stdout);
+      if (result.exitCode !== 0 && printed === null) await this.#runWranglerMustSucceed(args, result);
 
-      return await this.#resolveVersionByTag(configPath, correlationTag);
+      const resolved = await this.#resolveVersionByTag(configPath, correlationTag);
+      if (printed !== null && resolved.providerVersionId.toLowerCase() !== printed) {
+        throw new Error('Cloudflare upload exited non-zero and its printed version does not match the tagged version');
+      }
+      return resolved;
     });
   }
 
@@ -205,8 +208,8 @@ export class CloudflareWorkersDeploymentProvider implements PublicDeploymentProv
     return { providerVersionId };
   }
 
-  async #runWranglerMustSucceed(args: readonly string[]): Promise<CommandResult> {
-    const result = await this.#commandRunner.run(this.#wranglerBin, args);
+  async #runWranglerMustSucceed(args: readonly string[], ran?: CommandResult): Promise<CommandResult> {
+    const result = ran ?? await this.#commandRunner.run(this.#wranglerBin, args);
     if (result.exitCode !== 0) {
       if (looksIndeterminate(result.stderr) || looksIndeterminate(result.stdout)) {
         throw new IndeterminateDeploymentError('Cloudflare Wrangler command state is indeterminate');
@@ -414,6 +417,12 @@ function assertValidProviderVersionId(providerVersionId: string): void {
   if (!VERSION_ID_PATTERN.test(providerVersionId)) {
     throw new Error('providerVersionId must be a non-blank Cloudflare version identifier');
   }
+}
+
+/** The single `Worker Version ID: <uuid>` line wrangler prints once the upload is accepted, or null if absent or repeated. */
+function printedVersionId(stdout: string): string | null {
+  const ids = [...stdout.matchAll(/^Worker Version ID: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*$/gim)].map((m) => m[1]!.toLowerCase());
+  return ids.length === 1 ? ids[0]! : null;
 }
 
 function looksIndeterminate(text: string): boolean {
